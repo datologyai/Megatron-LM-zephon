@@ -4,6 +4,7 @@
 
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -50,20 +51,23 @@ def test_entrypoint_registers_external_loader_config_before_pretrain(monkeypatch
             "--no-persist-layer-norm",
         ],
     )
-    gpt = SimpleNamespace(
-        has_nvidia_modelopt=False, forward_step=object(), get_embedding_ranks=object()
-    )
+    gpt = SimpleNamespace(has_nvidia_modelopt=False, forward_step=object())
     monkeypatch.setitem(sys.modules, "pretrain_gpt", gpt)
 
     def check_pretrain(cfg, provider, model_type, forward_step, **kwargs):
         assert global_vars.get_run_config() is cfg
-        # The training runtime must accept the config without constructing stock GPT datasets.
+        # The training runtime must accept the config and supply GPT batch metadata
+        # (sequence length, inter-document masking) without building stock datasets.
         cfg.validate()
         cfg.finalize()
-        assert cfg.data.dataset is None
+        assert cfg.data.dataset is not None
+        assert cfg.data.dataset.sequence_length == 16
+        assert cfg.data.creates_attention_mask() is False
         assert cfg.data.dataloader.dataloader_type == "external"
         assert provider is zephon_train_valid_test_datasets_provider
-        assert forward_step is gpt.forward_step
+        assert isinstance(forward_step, partial)
+        assert forward_step.func is gpt.forward_step
+        assert callable(forward_step.keywords["loss_func"])
         # Tokenizer construction and vocabulary binding belong to initialize_megatron().
         assert cfg.model.vocab_size is None
 
