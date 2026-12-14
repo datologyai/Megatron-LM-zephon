@@ -51,7 +51,10 @@ def test_entrypoint_registers_external_loader_config_before_pretrain(monkeypatch
             "--no-persist-layer-norm",
         ],
     )
-    gpt = SimpleNamespace(has_nvidia_modelopt=False, forward_step=object())
+    def forward_step(*args, **kwargs):
+        return None
+
+    gpt = SimpleNamespace(has_nvidia_modelopt=False, forward_step=forward_step)
     monkeypatch.setitem(sys.modules, "pretrain_gpt", gpt)
 
     def check_pretrain(cfg, provider, model_type, forward_step, **kwargs):
