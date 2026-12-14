@@ -36,11 +36,6 @@ def add_zephon_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     group.add_argument(
         "--zephon-run-id", default=None, help="Stable identity for the Zephon data stream"
     )
-    group.add_argument(
-        "--dataloader-save",
-        default=None,
-        help="Directory used to save and restore Zephon dataloader state",
-    )
     if gpt.has_nvidia_modelopt:
         parser = gpt.add_modelopt_args(parser)
     return parser
