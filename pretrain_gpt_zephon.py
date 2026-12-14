@@ -36,11 +36,6 @@ def add_zephon_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     group.add_argument(
         "--zephon-run-id", default=None, help="Stable identity for the Zephon data stream"
     )
-    group.add_argument(
-        "--dataloader-save",
-        default=None,
-        help="Directory used to save and restore Zephon dataloader state",
-    )
     if gpt.has_nvidia_modelopt:
         parser = gpt.add_modelopt_args(parser)
     return parser
@@ -49,11 +44,14 @@ def add_zephon_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
 def main() -> None:
     """Parse Megatron and Zephon arguments, then run GPT pretraining."""
 
+    from functools import partial
+
     import pretrain_gpt as gpt
     from megatron.core.enums import ModelType
     from megatron.training import inprocess_restart, pretrain
     from megatron.training.argument_utils import (
         gpt_config_from_args,
+        gpt_data_config_from_args,
         pretrain_cfg_container_from_args,
     )
     from megatron.training.arguments import parse_and_validate_args
@@ -61,6 +59,7 @@ def main() -> None:
         zephon_train_valid_test_datasets_provider,
     )
     from megatron.training.global_vars import set_run_config
+    from megatron.training.losses import build_loss_func
 
     wrapped_pretrain, store = inprocess_restart.maybe_wrap_for_inprocess_restart(pretrain)
     args = parse_and_validate_args(
@@ -71,15 +70,16 @@ def main() -> None:
             "create_attention_mask_in_dataloader": False,
         },
     )
-    if gpt.has_nvidia_modelopt:
-        gpt.maybe_enable_modelopt(args)
-    if gpt.has_nvidia_modelopt and getattr(args, "modelopt_enabled", False):
-        model_cfg = gpt_config_from_args(
-            args, model_config_cls=gpt.ModelOptModelConfig, vocab_size_from_tokenizer=True
-        )
-    else:
-        model_cfg = gpt_config_from_args(args, vocab_size_from_tokenizer=True)
-    full_config = pretrain_cfg_container_from_args(args, model_cfg)
+    # Zephon does not emit explicit attention_mask tensors; force the flag off
+    # because validate_args() only applies args_defaults when an arg is None.
+    args.create_attention_mask_in_dataloader = False
+    model_cfg = gpt_config_from_args(args, vocab_size_from_tokenizer=True)
+    full_config = pretrain_cfg_container_from_args(
+        args, model_cfg, data_cfg=gpt_data_config_from_args(args)
+    )
+    if gpt.has_nvidia_modelopt and gpt.should_use_modelopt_config(args):
+        gpt.apply_modelopt_model_config(full_config.model, args)
+        full_config.distillation = gpt.distillation_config_from_args(args, full_config.model)
     # pretrain() finalizes the registered config and initializes the tokenizer
     # and other runtime services, including binding the model vocabulary.
     set_run_config(full_config)
@@ -87,9 +87,8 @@ def main() -> None:
         full_config,
         zephon_train_valid_test_datasets_provider,
         ModelType.encoder_or_decoder,
-        gpt.forward_step,
+        partial(gpt.forward_step, loss_func=build_loss_func(full_config)),
         store=store,
-        get_embedding_ranks=gpt.get_embedding_ranks,
     )
 
 
