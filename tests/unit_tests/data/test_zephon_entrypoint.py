@@ -51,6 +51,7 @@ def test_entrypoint_registers_external_loader_config_before_pretrain(monkeypatch
             "--no-persist-layer-norm",
         ],
     )
+
     def forward_step(*args, **kwargs):
         return None
 

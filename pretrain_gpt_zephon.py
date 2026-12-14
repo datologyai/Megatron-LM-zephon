@@ -70,6 +70,9 @@ def main() -> None:
             "create_attention_mask_in_dataloader": False,
         },
     )
+    # Zephon does not emit explicit attention_mask tensors; force the flag off
+    # because validate_args() only applies args_defaults when an arg is None.
+    args.create_attention_mask_in_dataloader = False
     model_cfg = gpt_config_from_args(args, vocab_size_from_tokenizer=True)
     full_config = pretrain_cfg_container_from_args(
         args, model_cfg, data_cfg=gpt_data_config_from_args(args)
