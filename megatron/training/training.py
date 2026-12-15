@@ -6231,23 +6231,30 @@ def build_train_valid_test_data_iterators(
     # loaded by now, so train_state.iteration is the iteration whose state we need. An initial
     # finetune or pretrained-checkpoint load at iteration 0, or a fresh run with no --load at all,
     # starts the data stream fresh; an ordinary --load that resolves to iteration 0 still looks
-    # for state, so strict mode catches it.
+    # for state, so strict mode catches it. Loaders requiring state after the first step
+    # always start fresh at zero and must restore successfully at every later iteration.
     train_state = get_train_state()
+    requires_state = getattr(train_dataloader, 'requires_state_after_first_step', False) is True
     starts_fresh = train_state.iteration == 0 and (
-        not cfg.checkpoint.load
+        requires_state
+        or not cfg.checkpoint.load
         or train_state.effective_finetune
         or cfg.checkpoint.pretrained_checkpoint is not None
     )
     if train_data_iterator is not None and not starts_fresh:
         dataloader_cfg = cfg.data.dataloader
         dataloader_state_path = dataloader_cfg.dataloader_load or dataloader_cfg.dataloader_save
+        if requires_state and not dataloader_state_path:
+            raise ValueError(
+                'Resuming this dataloader requires --dataloader-load or --dataloader-save'
+            )
         maybe_load_dataloader_state(
             train_data_iterator,
             train_state.iteration,
             dataloader_state_path,
             pp_group=pp_group,
             dp_group=dp_group,
-            strict=dataloader_cfg.strict_dataloader_state_load,
+            strict=requires_state or dataloader_cfg.strict_dataloader_state_load,
         )
 
     if valid_dataloaders is not None:
