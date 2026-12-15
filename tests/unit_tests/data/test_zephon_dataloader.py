@@ -17,15 +17,14 @@ from megatron.training.datasets.zephon_dataloader import (
     ZephonDataConfig,
     ZephonSource,
     _build_zephon_runtime_options,
-    _restore_dataloader_state,
     _validate_zephon_launch,
-    _zephon_dataloader_checkpoint_path,
     _zephon_tokenizer_id_from_args,
     apply_zephon_runtime_overrides,
     load_zephon_data_config,
     zephon_train_valid_test_datasets_provider,
 )
 from megatron.training.state import TrainState
+from megatron.training.training import build_train_valid_test_data_iterators
 
 
 @pytest.fixture(autouse=True)
@@ -457,9 +456,9 @@ def _save_with_megatron(
 ) -> Path:
     """Write a dataloader checkpoint through Megatron's own save path; return where it landed."""
 
-    iterator = SimpleNamespace(
-        iterable=SimpleNamespace(save_state=lambda: state or {"zephon": b"complete-global-state"})
-    )
+    if state is None:
+        state = {"zephon": pickle.dumps("complete-global-state")}
+    iterator = SimpleNamespace(iterable=SimpleNamespace(save_state=lambda: state))
     saved_paths = []
     real_save = torch.save
     with (
@@ -526,6 +525,49 @@ def test_zephon_checkpoint_gathers_on_every_rank_but_only_dp0_writes(tmp_path, d
         assert not list(tmp_path.iterdir())
 
 
+def _build_train_iterator(
+    save_root,
+    *,
+    load_root=None,
+    model_load="/model",
+    pretrained=None,
+    strict=False,
+    dp_rank=0,
+    dp_size=1,
+    pp_size=1,
+):
+    """Run the provider and Megatron iterator restore, replacing the data source and groups."""
+    loader = MegatronZephonDataLoader.__new__(MegatronZephonDataLoader)
+    loader._pipeline = mock.Mock()
+    args = _provider_args()
+    args.load = model_load
+    args.dataloader_save = save_root
+    args.dataloader_load = load_root
+    args.dataloader_type = "external"
+    args.strict_dataloader_state_load = strict
+    cfg = SimpleNamespace(
+        data=SimpleNamespace(dataloader=args),
+        checkpoint=SimpleNamespace(load=model_load, pretrained_checkpoint=pretrained),
+    )
+    with (
+        mock.patch("megatron.training.training.get_run_config", return_value=cfg),
+        mock.patch("megatron.training.training.build_train_valid_test_data_loaders") as build,
+        mock.patch(
+            "megatron.training.checkpointing.mpu.get_data_parallel_rank", return_value=dp_rank
+        ),
+        mock.patch(
+            "megatron.training.checkpointing.mpu.get_pipeline_model_parallel_world_size",
+            return_value=pp_size,
+        ),
+    ):
+        loaders, _ = _call_provider(args, loader, dp_rank=dp_rank, dp_size=dp_size)
+        build.return_value = loaders
+        iterator, _, _ = build_train_valid_test_data_iterators(
+            zephon_train_valid_test_datasets_provider
+        )
+    return iterator
+
+
 @pytest.mark.parametrize("pp_size,ep_size", [(1, 1), (2, 1), (1, 8), (2, 8)])
 def test_restore_path_matches_megatron_save_path(
     tmp_path: Path, pp_size: int, ep_size: int
@@ -534,132 +576,138 @@ def test_restore_path_matches_megatron_save_path(
 
     with (
         mock.patch(
-            "megatron.training.checkpointing.mpu.get_pipeline_model_parallel_world_size",
-            return_value=pp_size,
-        ),
-        mock.patch(
             "megatron.training.checkpointing.mpu.get_expert_model_parallel_world_size",
             return_value=ep_size,
         ),
         mock.patch(
             "megatron.training.checkpointing.mpu.get_expert_model_parallel_rank", return_value=5
         ),
+        mock.patch("torch.load", wraps=torch.load) as read,
     ):
-        restore_path = _zephon_dataloader_checkpoint_path(
-            SimpleNamespace(dataloader_save=tmp_path), 7
-        )
+        iterator = _build_train_iterator(tmp_path, pp_size=pp_size)
 
-    assert Path(restore_path) == save_path
+    read.assert_called_once()
+    assert Path(read.call_args.args[0]) == save_path
     assert save_path.name == "train_dataloader_dprank000.pt"
-
-
-class _RecordingLoader:
-    def __init__(self) -> None:
-        self.restored = []
-
-    def restore_state(self, state_dict) -> None:
-        self.restored.append(state_dict)
-
-
-def _resume_args(tmp_path: Path, *, load: str | None = "/model"):
-    # Upstream stores restored progress in TrainState, not the CLI namespace.
-    return SimpleNamespace(load=load, dataloader_save=tmp_path)
+    iterator.iterable._pipeline.restore.assert_called_once_with("complete-global-state")
 
 
 @pytest.mark.parametrize("saved_dp_size,resumed_dp_size", [(1, 2), (2, 1)])
 def test_elastic_resume_uses_canonical_dp0_checkpoint_on_every_rank(
     tmp_path: Path, saved_dp_size: int, resumed_dp_size: int
 ) -> None:
-    args = _resume_args(tmp_path)
     _save_with_megatron(tmp_path, dp_rank=0)
     if saved_dp_size > 1:
         _save_with_megatron(tmp_path, dp_rank=1, state={"zephon": b"noncanonical-state"})
-    loaders = [_RecordingLoader() for _ in range(resumed_dp_size)]
+    for rank in range(resumed_dp_size):
+        iterator = _build_train_iterator(tmp_path, dp_rank=rank, dp_size=resumed_dp_size)
+        iterator.iterable._pipeline.restore.assert_called_once_with("complete-global-state")
 
-    with mock.patch(
-        "megatron.training.checkpointing.mpu.get_pipeline_model_parallel_world_size", return_value=1
-    ):
-        for loader in loaders:
-            _restore_dataloader_state(loader, args)
 
-    assert [loader.restored for loader in loaders] == [
-        [{"zephon": b"complete-global-state"}] for _ in range(resumed_dp_size)
-    ]
+@pytest.mark.parametrize("destination", ["unset", "empty", "stale", "same"])
+def test_explicit_dataloader_load_restores_once(tmp_path: Path, destination: str) -> None:
+    source = tmp_path / "source"
+    save_root = {"unset": None, "same": source}.get(destination, tmp_path / "destination")
+    path = _save_with_megatron(source)
+    if destination == "stale":
+        _save_with_megatron(save_root, state={"zephon": pickle.dumps("wrong-stream")})
+
+    with mock.patch("torch.load", wraps=torch.load) as read:
+        iterator = _build_train_iterator(save_root, load_root=source)
+
+    read.assert_called_once()
+    assert Path(read.call_args.args[0]) == path
+    iterator.iterable._pipeline.restore.assert_called_once_with("complete-global-state")
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_empty_load_path_does_not_read_save_directory(tmp_path: Path, strict: bool) -> None:
+    _save_with_megatron(tmp_path)
+    with mock.patch("torch.load", wraps=torch.load) as read:
+        with pytest.raises(ValueError, match="--dataloader-load cannot be empty"):
+            _build_train_iterator(tmp_path, load_root="", strict=strict)
+    read.assert_not_called()
 
 
 def test_requested_resume_requires_matching_dataloader_checkpoint(tmp_path: Path) -> None:
-    args = _resume_args(tmp_path)
-    missing_path = tmp_path / "missing.pt"
-
-    with (
-        mock.patch(
-            "megatron.training.datasets.zephon_dataloader._zephon_dataloader_checkpoint_path",
-            return_value=str(missing_path),
-        ),
-        pytest.raises(FileNotFoundError, match="iteration 7.*missing.pt"),
-    ):
-        _restore_dataloader_state(_RecordingLoader(), args)
-
-    args.dataloader_save = None
-    with pytest.raises(ValueError, match="--load requires --dataloader-save"):
-        _restore_dataloader_state(_RecordingLoader(), args)
+    _save_with_megatron(tmp_path)
+    source = tmp_path / "source"
+    _save_with_megatron(source, iteration=6)
+    with pytest.raises(FileNotFoundError, match="source.*iter_0000007"):
+        _build_train_iterator(tmp_path, load_root=source)
+    with pytest.raises(FileNotFoundError, match="iter_0000007"):
+        _build_train_iterator(source)
+    with pytest.raises(ValueError, match="--dataloader-load or --dataloader-save"):
+        _build_train_iterator(None)
 
 
-def test_fresh_training_does_not_require_dataloader_checkpoint(tmp_path: Path) -> None:
-    args = _resume_args(tmp_path, load=None)
-    loader = _RecordingLoader()
-
-    _restore_dataloader_state(loader, args)
-
-    assert loader.restored == []
-
-
-def test_iteration_zero_load_starts_a_fresh_dataloader_stream(
-    tmp_path: Path, resume_train_state
-) -> None:
-    loader = _RecordingLoader()
+def test_strict_resume_at_iteration_zero_requires_state(tmp_path: Path, resume_train_state) -> None:
     resume_train_state.iteration = 0
+    source = tmp_path / "source"
+    _save_with_megatron(tmp_path, iteration=0)
+    with pytest.raises(FileNotFoundError, match="source.*iter_0000000"):
+        _build_train_iterator(tmp_path, load_root=source, strict=True)
 
-    _restore_dataloader_state(loader, _resume_args(tmp_path))
-
-    assert loader.restored == []
+    path = _save_with_megatron(source, iteration=0)
+    with mock.patch("torch.load", wraps=torch.load) as read:
+        iterator = _build_train_iterator(tmp_path, load_root=source, strict=True)
+    read.assert_called_once()
+    assert Path(read.call_args.args[0]) == path
+    iterator.iterable._pipeline.restore.assert_called_once_with("complete-global-state")
 
 
 @pytest.mark.parametrize(
-    ("payload", "message"),
+    "initial_load,strict",
+    [("ordinary", False)]
+    + [(mode, strict) for mode in ("fresh", "finetune", "pretrained") for strict in (False, True)],
+)
+def test_iteration_zero_starts_a_fresh_dataloader_stream(
+    tmp_path: Path, resume_train_state, initial_load: str, strict: bool
+) -> None:
+    resume_train_state.iteration = 0
+    resume_train_state.effective_finetune = initial_load == "finetune"
+    _save_with_megatron(tmp_path, iteration=0)
+    with mock.patch("torch.load", wraps=torch.load) as read:
+        iterator = _build_train_iterator(
+            tmp_path,
+            model_load=None if initial_load == "fresh" else "/model",
+            pretrained="/initial" if initial_load == "pretrained" else None,
+            strict=strict,
+        )
+
+    read.assert_not_called()
+    iterator.iterable._pipeline.restore.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "payload",
     [
-        (["not", "a", "mapping"], "expected a mapping"),
-        ({"unexpected": 7}, "missing mapping 'dataloader_state_dict'"),
+        ["not", "a", "mapping"],
+        {"unexpected": 7},
+        {"dataloader_state_dict": []},
+        {"dataloader_state_dict": {"zephon": b"invalid"}},
     ],
 )
-def test_malformed_dataloader_checkpoint_raises_useful_error(
-    tmp_path: Path, payload, message: str
-) -> None:
-    path = tmp_path / "bad.pt"
+def test_malformed_dataloader_checkpoint_raises_useful_error(tmp_path: Path, payload) -> None:
+    path = _save_with_megatron(tmp_path)
     torch.save(payload, path)
 
-    with (
-        mock.patch(
-            "megatron.training.datasets.zephon_dataloader._zephon_dataloader_checkpoint_path",
-            return_value=str(path),
-        ),
-        pytest.raises(ValueError, match=message),
-    ):
-        _restore_dataloader_state(_RecordingLoader(), _resume_args(tmp_path))
+    with pytest.raises(RuntimeError, match="Failed to restore dataloader state") as error:
+        _build_train_iterator(tmp_path)
+    assert str(path) in str(error.value)
+    assert error.value.__cause__ is not None
 
 
 def test_unreadable_dataloader_checkpoint_raises_useful_error(tmp_path: Path) -> None:
-    path = tmp_path / "unreadable.pt"
+    _save_with_megatron(tmp_path)
+    source = tmp_path / "source"
+    path = _save_with_megatron(source)
     path.write_bytes(b"not a torch checkpoint")
 
-    with (
-        mock.patch(
-            "megatron.training.datasets.zephon_dataloader._zephon_dataloader_checkpoint_path",
-            return_value=str(path),
-        ),
-        pytest.raises(RuntimeError, match="Failed to load Zephon dataloader checkpoint"),
-    ):
-        _restore_dataloader_state(_RecordingLoader(), _resume_args(tmp_path))
+    with pytest.raises(RuntimeError, match="Failed to restore dataloader state") as error:
+        _build_train_iterator(tmp_path, load_root=source)
+    assert str(path) in str(error.value)
+    assert error.value.__cause__ is not None
 
 
 def test_restore_state_rejects_malformed_opaque_checkpoint() -> None:
@@ -688,8 +736,8 @@ def test_restore_state_leaves_iterator_initialization_lazy() -> None:
     assert loader._iterator is None
 
 
-def test_provider_gives_zephon_its_own_tokenizer_identifier() -> None:
-    args = SimpleNamespace(
+def _provider_args():
+    return SimpleNamespace(
         eval_iters=0,
         context_parallel_size=1,
         rampup_batch_size=None,
@@ -713,7 +761,9 @@ def test_provider_gives_zephon_its_own_tokenizer_identifier() -> None:
         reset_position_ids=True,
         eod_mask_loss=True,
     )
-    loader = object()
+
+
+def _call_provider(args, loader, *, dp_rank, dp_size):
     tokenizer = SimpleNamespace(bos_id=11, eos_id=12)
 
     with (
@@ -732,11 +782,11 @@ def test_provider_gives_zephon_its_own_tokenizer_identifier() -> None:
         ),
         mock.patch(
             "megatron.training.datasets.zephon_dataloader.mpu.get_data_parallel_rank",
-            return_value=1,
+            return_value=dp_rank,
         ),
         mock.patch(
             "megatron.training.datasets.zephon_dataloader.mpu.get_data_parallel_world_size",
-            return_value=2,
+            return_value=dp_size,
         ),
         mock.patch(
             "megatron.training.datasets.zephon_dataloader.get_num_microbatches", return_value=2
@@ -748,9 +798,13 @@ def test_provider_gives_zephon_its_own_tokenizer_identifier() -> None:
         mock.patch(
             "megatron.training.datasets.zephon_dataloader.get_tokenizer", return_value=tokenizer
         ),
-        mock.patch("megatron.training.datasets.zephon_dataloader._restore_dataloader_state"),
     ):
-        result = zephon_train_valid_test_datasets_provider([])
+        return zephon_train_valid_test_datasets_provider([]), loader_type
+
+
+def test_provider_gives_zephon_its_own_tokenizer_identifier() -> None:
+    loader = object()
+    result, loader_type = _call_provider(_provider_args(), loader, dp_rank=1, dp_size=2)
 
     assert loader_type.call_args.kwargs["tokenizer_id"] == "example/tokenizer"
     assert loader_type.call_args.kwargs["bos_token_id"] == 11

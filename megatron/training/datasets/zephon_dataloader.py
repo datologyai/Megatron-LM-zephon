@@ -19,8 +19,7 @@ from zephon.work import MixtureSpec, StaticMixtureWorkSource, TokenEstimation
 
 from megatron.core import mpu
 from megatron.core.num_microbatches_calculator import get_num_microbatches
-from megatron.training import get_args, get_tokenizer, get_train_state, print_rank_0
-from megatron.training.checkpointing import get_checkpoint_name
+from megatron.training import get_args, get_tokenizer
 
 TOKENS_FIELD = "input_ids"
 DEFAULT_AGGREGATE_STORE = "torch://"
@@ -262,6 +261,8 @@ class MegatronZephonDataLoader:
     # Every pipeline joins checkpoint aggregation; only DP0 persists the merged result.
     is_save_state_rank_independent = True
     is_save_state_collective = True
+    # After the first step, restarting the stream would replay data the model has already seen.
+    requires_state_after_first_step = True
 
     def __init__(
         self,
@@ -393,6 +394,8 @@ class MegatronZephonDataLoader:
     def restore_state(self, state_dict: Mapping[str, Any]) -> None:
         """Restore a state previously returned by :meth:`save_state`."""
 
+        if not isinstance(state_dict, Mapping):
+            raise ValueError("Expected Zephon checkpoint state to be a mapping")
         checkpoint = state_dict.get("zephon")
         if not isinstance(checkpoint, bytes):
             raise ValueError("Expected Zephon checkpoint state to contain bytes")
@@ -405,55 +408,6 @@ class MegatronZephonDataLoader:
         except Exception as exc:
             raise ValueError("Zephon checkpoint state is malformed or incompatible") from exc
         self._iterator = None
-
-
-def _zephon_dataloader_checkpoint_path(args: Any, iteration: int) -> str:
-    """Select the complete Zephon checkpoint owned by canonical DP rank 0."""
-
-    # Must match the path maybe_save_dataloader_state writes: DP-sharded only, under TP0/PP0.
-    return get_checkpoint_name(
-        args.dataloader_save,
-        iteration,
-        tensor_rank=0,
-        pipeline_rank=0,
-        expert_parallel=False,
-        expert_rank=0,
-        basename="train_dataloader_dprank000.pt",
-    )
-
-
-def _restore_dataloader_state(loader: MegatronZephonDataLoader, args: Any) -> None:
-    iteration = get_train_state().iteration
-    if args.load is None or iteration == 0:
-        return
-    if not args.dataloader_save:
-        raise ValueError("Zephon resume with --load requires --dataloader-save")
-
-    state_path = _zephon_dataloader_checkpoint_path(args, iteration)
-    if not os.path.exists(state_path):
-        raise FileNotFoundError(
-            f"Zephon dataloader checkpoint for iteration {iteration} was not found at "
-            f"{state_path}"
-        )
-    try:
-        saved = torch.load(state_path, map_location="cpu", weights_only=False)
-    except Exception as exc:
-        raise RuntimeError(f"Failed to load Zephon dataloader checkpoint at {state_path}") from exc
-    if not isinstance(saved, Mapping):
-        raise ValueError(
-            f"Malformed Zephon dataloader checkpoint at {state_path}: expected a mapping"
-        )
-    state_dict = saved.get("dataloader_state_dict")
-    if not isinstance(state_dict, Mapping):
-        raise ValueError(
-            f"Malformed Zephon dataloader checkpoint at {state_path}: "
-            "missing mapping 'dataloader_state_dict'"
-        )
-    try:
-        loader.restore_state(state_dict)
-    except (ValueError, TypeError, pickle.PickleError) as exc:
-        raise ValueError(f"Malformed Zephon dataloader state at {state_path}: {exc}") from exc
-    print_rank_0(f"> restored Zephon dataloader state from {state_path}")
 
 
 def _validate_zephon_launch(args: Any) -> None:
@@ -520,7 +474,6 @@ def zephon_train_valid_test_datasets_provider(
         return_cu_seqlens=args.dataloader_inter_document_masking,
         num_batches_per_train_step=get_num_microbatches() * data_parallel_size,
     )
-    _restore_dataloader_state(loader, args)
     return loader, None, None
 
 

@@ -176,9 +176,18 @@ Keep the recipe, tokenizer, sequence length, seed, logical global batch,
 canonical lane count, and run ID unchanged across resume.
 The physical data-parallel degree may change. Resume only from a completed
 model checkpoint with the corresponding dataloader checkpoint directory.
-Model checkpointing through `--save` requires `--dataloader-save`; iteration-zero
-model initialization starts a fresh Zephon stream, while later resumes require
-the exactly matching dataloader checkpoint.
+Model checkpointing through `--save` requires `--dataloader-save`.
+
+To resume from A and write future checkpoints to B, use
+`--dataloader-load A --dataloader-save B`. Megatron restores Zephon once from A.
+Omit `--dataloader-load` to read from B. An explicit empty string is invalid
+when restoring. After iteration zero, missing or unreadable state in the
+selected directory stops the run, even if another directory has that iteration.
+
+At iteration zero, Zephon starts fresh by default. An ordinary `--load` with
+`--strict-dataloader-state-load` requires the iteration-zero dataloader checkpoint.
+Fresh runs, finetuning and pretrained initialization still start a new stream.
+Use `--exit-on-missing-checkpoint` to fail if the model checkpoint is missing.
 
 Use `--dataloader-inter-document-masking` to restrict attention across packed
 document boundaries. The legacy `--reset-attention-mask` option is accepted
