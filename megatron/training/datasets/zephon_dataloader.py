@@ -261,7 +261,7 @@ class MegatronZephonDataLoader:
     # Every pipeline joins checkpoint aggregation; only DP0 persists the merged result.
     is_save_state_rank_independent = True
     is_save_state_collective = True
-    # Start fresh at step zero. Once training advances, replaying from the start loses alignment.
+    # After the first step, restarting the stream would replay data the model has already seen.
     requires_state_after_first_step = True
 
     def __init__(

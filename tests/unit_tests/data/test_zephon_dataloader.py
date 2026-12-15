@@ -531,6 +531,7 @@ def _build_train_iterator(
     load_root=None,
     model_load="/model",
     pretrained=None,
+    strict=False,
     dp_rank=0,
     dp_size=1,
     pp_size=1,
@@ -543,7 +544,7 @@ def _build_train_iterator(
     args.dataloader_save = save_root
     args.dataloader_load = load_root
     args.dataloader_type = "external"
-    args.strict_dataloader_state_load = False
+    args.strict_dataloader_state_load = strict
     cfg = SimpleNamespace(
         data=SimpleNamespace(dataloader=args),
         checkpoint=SimpleNamespace(load=model_load, pretrained_checkpoint=pretrained),
@@ -619,6 +620,15 @@ def test_explicit_dataloader_load_restores_once(tmp_path: Path, destination: str
     iterator.iterable._pipeline.restore.assert_called_once_with("complete-global-state")
 
 
+@pytest.mark.parametrize("strict", [False, True])
+def test_empty_load_path_does_not_read_save_directory(tmp_path: Path, strict: bool) -> None:
+    _save_with_megatron(tmp_path)
+    with mock.patch("torch.load", wraps=torch.load) as read:
+        with pytest.raises(ValueError, match="--dataloader-load cannot be empty"):
+            _build_train_iterator(tmp_path, load_root="", strict=strict)
+    read.assert_not_called()
+
+
 def test_requested_resume_requires_matching_dataloader_checkpoint(tmp_path: Path) -> None:
     _save_with_megatron(tmp_path)
     source = tmp_path / "source"
@@ -631,9 +641,28 @@ def test_requested_resume_requires_matching_dataloader_checkpoint(tmp_path: Path
         _build_train_iterator(None)
 
 
-@pytest.mark.parametrize("initial_load", ["fresh", "ordinary", "finetune", "pretrained"])
+def test_strict_resume_at_iteration_zero_requires_state(tmp_path: Path, resume_train_state) -> None:
+    resume_train_state.iteration = 0
+    source = tmp_path / "source"
+    _save_with_megatron(tmp_path, iteration=0)
+    with pytest.raises(FileNotFoundError, match="source.*iter_0000000"):
+        _build_train_iterator(tmp_path, load_root=source, strict=True)
+
+    path = _save_with_megatron(source, iteration=0)
+    with mock.patch("torch.load", wraps=torch.load) as read:
+        iterator = _build_train_iterator(tmp_path, load_root=source, strict=True)
+    read.assert_called_once()
+    assert Path(read.call_args.args[0]) == path
+    iterator.iterable._pipeline.restore.assert_called_once_with("complete-global-state")
+
+
+@pytest.mark.parametrize(
+    "initial_load,strict",
+    [("ordinary", False)]
+    + [(mode, strict) for mode in ("fresh", "finetune", "pretrained") for strict in (False, True)],
+)
 def test_iteration_zero_starts_a_fresh_dataloader_stream(
-    tmp_path: Path, resume_train_state, initial_load: str
+    tmp_path: Path, resume_train_state, initial_load: str, strict: bool
 ) -> None:
     resume_train_state.iteration = 0
     resume_train_state.effective_finetune = initial_load == "finetune"
@@ -643,6 +672,7 @@ def test_iteration_zero_starts_a_fresh_dataloader_stream(
             tmp_path,
             model_load=None if initial_load == "fresh" else "/model",
             pretrained="/initial" if initial_load == "pretrained" else None,
+            strict=strict,
         )
 
     read.assert_not_called()

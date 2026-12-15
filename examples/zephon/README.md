@@ -177,12 +177,17 @@ canonical lane count, and run ID unchanged across resume.
 The physical data-parallel degree may change. Resume only from a completed
 model checkpoint with the corresponding dataloader checkpoint directory.
 Model checkpointing through `--save` requires `--dataloader-save`.
-At iteration zero, Zephon starts a fresh stream. At later iterations, Megatron
-restores the stream once from `--dataloader-load` or, when omitted, from
-`--dataloader-save`. For example, use `--dataloader-load A --dataloader-save B`
-to resume from A and write future checkpoints to B. Missing or unreadable
-state for the loaded model iteration in A aborts the run even if B contains
-state at the same iteration.
+
+To resume from A and write future checkpoints to B, use
+`--dataloader-load A --dataloader-save B`. Megatron restores Zephon once from A.
+Omit `--dataloader-load` to read from B. An explicit empty string is invalid
+when restoring. After iteration zero, missing or unreadable state in the
+selected directory stops the run, even if another directory has that iteration.
+
+At iteration zero, Zephon starts fresh by default. An ordinary `--load` with
+`--strict-dataloader-state-load` requires the iteration-zero dataloader checkpoint.
+Fresh runs, finetuning and pretrained initialization still start a new stream.
+Use `--exit-on-missing-checkpoint` to fail if the model checkpoint is missing.
 
 Use `--dataloader-inter-document-masking` to restrict attention across packed
 document boundaries. The legacy `--reset-attention-mask` option is accepted
